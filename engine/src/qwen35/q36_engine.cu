@@ -726,21 +726,30 @@ __global__ void k_attn_part4(const float* q, const int8_t* kc, const int8_t* vc,
 /// The chunks merged, times sigmoid(gate): grid (n_rows), block HD.
 /// k_attn_part / 16 / 8 (KV = KvMode) with the cache read once for up to 16 queries: a block takes one chunk of one KV head for a tile
 /// of query heads (and rows) that share it, where those kernels read it again for every head of every row.  Each query's
-/// arithmetic is theirs, in their order, so the partials are bitwise the same.  One session (no batch rows).
-/// grid (chunks, HKV * tiles of 16 / (H / HKV) rows), block 256.
+/// arithmetic is theirs, in their order, so the partials are bitwise the same.  Batch rows (rs.cell): a tile is one row, on its own
+/// session's cache.  grid (chunks, HKV * tiles of 16 / (H / HKV) rows, or HKV * rows), block 256.
 template <int KV>
 __global__ void __launch_bounds__(kChunkCells) k_attn_part_shared(const float* q, const void* kc, const void* vc, const float* ksc,
-                                                                 const float* vsc, const int32_t* pos0, int nt, int block, int H,
-                                                                 int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm,
-                                                                 float* pl) {
+                                                                 const float* vsc, const int32_t* pos0, int nt, int H, int HKV,
+                                                                 int ctx, float scale, int n_chunk, float* pacc, float* pm,
+                                                                 float* pl, RowSel rs) {
     constexpr int HD = 256, NQ = 16;
     using Cell = std::conditional_t<KV == KV_FP32, float, std::conditional_t<KV == KV_FP16, __half, int8_t>>;
     __shared__ float qs[NQ][HD], sc[NQ][kChunkCells];
-    const int c = blockIdx.x, kvh = blockIdx.y % HKV, G = H / HKV, u0 = (int) (blockIdx.y / HKV) * NQ;
-    const int nq = min(NQ, nt * G - u0), p0 = c * kChunkCells, j = threadIdx.x, p = p0 + j;
+    const int c = blockIdx.x, kvh = blockIdx.y % HKV, G = H / HKV, per = rs.cell ? G : NQ, u0 = (int) (blockIdx.y / HKV) * per;
+    const int nq = min(per, nt * G - u0), p0 = c * kChunkCells, j = threadIdx.x, p = p0 + j;
+    if (rs.cell) {
+        const int t = u0 / G, sl = rs.slot[t];
+        kc = rs.kc[sl];
+        vc = rs.vc[sl];
+        if (rs.ksc) { ksc = rs.ksc[sl]; vsc = rs.vsc[sl]; }
+    }
     // query u of the KV head: row u / G, head kvh * G + u % G
     auto row_of = [&](int u) { return ((u0 + u) / G) * H + kvh * G + (u0 + u) % G; };
-    auto end_of = [&](int u) { return *pos0 + (block ? block : (u0 + u) / G + 1); };
+    auto end_of = [&](int u) {
+        const int t = (u0 + u) / G;
+        return rs.cell ? rs.cell[t] + 1 : *pos0 + (rs.block ? rs.block : t + 1);
+    };
     const int npos = end_of(nq - 1);   // the tile's last row sees the most cells
     if (p0 >= npos) return;
     for (int u = 0; u < nq; ++u) qs[u][j] = q[(size_t) row_of(u) * HD + j];
@@ -3124,18 +3133,19 @@ struct Engine {
                     const int nc = graph_mode ? n_chunk
                                               : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
                     // --kv picks the reader that matches the store (fp32 is the original kernel)
-                    if (g.block_draft && !rows_mode && T <= rows_per && kv_mode != KV_Q4) {
-                        const dim3 sg(nc, HKV * ((nt * (H / HKV) + 15) / 16));
+                    if (g.block_draft && T <= rows_per && kv_mode != KV_Q4 && H / HKV <= 16) {
+                        const dim3 sg(nc, HKV * (rows_mode ? nt : (nt * (H / HKV) + 15) / 16));
+                        const bool own = !rows_mode;   // (batch rows: rs names each row's cache)
                         const float sq = 1.0f / sqrtf((float) HD);
                         if (kv_mode == KV_FP32)
-                            k_attn_part_shared<KV_FP32><<<sg, kChunkCells, 0, st>>>(q, kc[li], vc[li], nullptr, nullptr, dpos, nt, rs.block, H, HKV,
-                                                                                    ctx, sq, n_chunk, pacc, pm, pl);
+                            k_attn_part_shared<KV_FP32><<<sg, kChunkCells, 0, st>>>(q, own ? kc[li] : nullptr, own ? vc[li] : nullptr, nullptr, nullptr, dpos, nt, H, HKV,
+                                                                                    ctx, sq, n_chunk, pacc, pm, pl, rs);
                         else if (kv_mode == KV_FP16)
-                            k_attn_part_shared<KV_FP16><<<sg, kChunkCells, 0, st>>>(q, kc[li], vc[li], nullptr, nullptr, dpos, nt, rs.block, H, HKV,
-                                                                                    ctx, sq, n_chunk, pacc, pm, pl);
+                            k_attn_part_shared<KV_FP16><<<sg, kChunkCells, 0, st>>>(q, own ? kc[li] : nullptr, own ? vc[li] : nullptr, nullptr, nullptr, dpos, nt, H, HKV,
+                                                                                    ctx, sq, n_chunk, pacc, pm, pl, rs);
                         else
-                            k_attn_part_shared<KV_INT8><<<sg, kChunkCells, 0, st>>>(q, kc[li], vc[li], ksc[li], vsc[li], dpos, nt, rs.block, H, HKV,
-                                                                                    ctx, sq, n_chunk, pacc, pm, pl);
+                            k_attn_part_shared<KV_INT8><<<sg, kChunkCells, 0, st>>>(q, own ? kc[li] : nullptr, own ? vc[li] : nullptr, own ? ksc[li] : nullptr,
+                                                                                    own ? vsc[li] : nullptr, dpos, nt, H, HKV, ctx, sq, n_chunk, pacc, pm, pl, rs);
                     } else if (kv_mode == KV_FP32)
                         k_attn_part<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : kc[li],
                                                                              rows_mode ? nullptr : vc[li], dpos, t0, H, HKV,
@@ -5222,9 +5232,73 @@ struct Serve {
         }
     }
 
-    /// One decode window over every active slot: one token each.
+    /// The only active slot's next round with the model's own drafts (clover_moe), as a request on the control lines runs them.
+    /// (With two slots the window's 8 rows leave too few drafts each to pay: measured level on a DGX Spark.)
+    strata::qwen35::DraftGate pace;
+    long long admitted = 0, paced = -1;   // requests let into a slot; the one `pace` was last started for
+    bool reading = false;                 // a prompt is being read between the windows: the engine's session is that prompt's
+    void window_self(int b) {
+        const auto t0 = Clock::now();
+        Slot& sl = slots[(size_t) b];
+        Engine::Sess& ss = E.sess[(size_t) b];
+        const int was = E.cur;
+        E.select(b);
+        std::vector<int32_t> drafts, seen;
+        int32_t picks[16];
+        std::function<int(int)> decide;
+        if (sl.smp.needs_logits()) {
+            seen = sl.hist;
+            decide = [&](int row) {
+                E.host_logits(lg, row);
+                seen.push_back(sample(lg, sl.smp, seen, sl.rng));
+                return (int) seen.back();
+            };
+        }
+        const int64_t p0 = E.pos;
+        const int a = E.spec_step(sl.x, {}, E.mtp_d, drafts, picks, nullptr, decide);
+        E.select(was);
+        sl.offered += (long long) drafts.size();
+        sl.accepted += a;
+        // the state holds x and every accepted draft, whether or not the answer ends inside them: so do the held tokens
+        ss.live.push_back(sl.x);
+        ss.live.insert(ss.live.end(), drafts.begin(), drafts.begin() + a);
+        for (int j = 0; j <= a; ++j) {
+            const int y = picks[j];
+            std::printf("BT %d %d\n", b, y);
+            ++sl.produced;
+            sl.hist.push_back(y);
+            const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
+                              : p0 + j + 2 > E.ctx ? "length" : nullptr;
+            if (fin) {
+                std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
+                std::fprintf(stderr, "strata batch: slot %d: %lld of %lld drafts accepted\n", b, sl.accepted, sl.offered);
+                sl.active = false;
+                ss.active = false;
+                --n_active;
+                break;
+            }
+            sl.x = y;
+        }
+        std::fflush(stdout);
+        pace.round(a + 1, ms_since(t0));
+    }
+
+    /// One decode window over every active slot: one token each, or a lone slot's round of drafts.
     void window() {
         poll_control();
+        if (E.m->g.block_draft && E.mtp_d > 0 && n_active == 1 && !reading) {
+            int b = 0;
+            while (!slots[(size_t) b].active) ++b;
+            if (E.sess[(size_t) b].pos + E.mtp_d + 1 <= E.ctx) {
+                if (paced != admitted) pace.begin_request();   // another request than before: judged afresh
+                paced = admitted;
+                if (pace.plain_ms > 0 && pace.draft()) { window_self(b); return; }
+                const auto t0 = Clock::now();
+                window_plain();
+                pace.plain_step(ms_since(t0));
+                return;
+            }
+        }
         if (E.bmtp && E.mtp_d > 0) {   // proposals need a row to spare and an eligible slot
             static const bool mtp_sampled = std::getenv("STRATA_Q36_MTP_SAMPLED") != nullptr && std::string(std::getenv("STRATA_Q36_MTP_SAMPLED")) != "0";
             int act = 0, elig = 0;
@@ -5459,6 +5533,7 @@ struct Serve {
         const Engine::TierSnap tstart = E.tier_snap();   // S7: the tier's counters for this request alone
         const int64_t fresh = (int64_t) (ids.size() - reuse);
         bool cancelled = false;
+        reading = true;
         const int64_t got = E.process(ids.data() + reuse, fresh, [&](int64_t done) -> bool {
             std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
                         (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
@@ -5473,6 +5548,7 @@ struct Serve {
             if (stop.load() && done < fresh) { cancelled = true; return false; }
             return true;
         });
+        reading = false;
         ss.live.insert(ss.live.end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
         ss.imgs.clear();
         bool cut = false;
@@ -5527,6 +5603,7 @@ struct Serve {
                 Slot& sl = slots[(size_t) slot];
                 sl = Slot{};
                 sl.active = true;
+                ++admitted;
                 sl.x = nx;
                 sl.produced = 1;
                 sl.max_new = max_new;
