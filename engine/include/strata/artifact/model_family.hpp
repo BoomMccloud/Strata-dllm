@@ -25,6 +25,8 @@ enum class ModelFamily {
 inline ModelFamily model_family_from_arch(const std::string& arch) {
     if (arch == "qwen4exp") return ModelFamily::Qwen4Exp;
     if (arch == "qwen35moe") return ModelFamily::Qwen35Moe;
+    // Clover-35B-A3B: Qwen3.6-35B-A3B's layers under its own key prefix, plus the tensors of its block-diffusion draft pass
+    if (arch == "clover_moe") return ModelFamily::Qwen35Moe;
     if (arch == "hy_v4_flash") return ModelFamily::Hy4Flash;
     if (arch == "inkling2" || arch == "inkling2_loop" || arch == "inkling2_loop_text") return ModelFamily::Inkling2Loop;
     // Ling-3.2-Air's Section 0 names no top-level "arch": config.model_type is bailing_moe_v3_vl and strata_family bailing_moe_v3

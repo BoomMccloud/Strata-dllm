@@ -32,9 +32,12 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     err = strata::check_architecture(meta);
     if (!err.empty()) return false;
     const strata::ModelFamily family = strata::model_family(meta);
-    const std::string p = std::string(strata::model_family_arch(family)) + ".";
+    const std::string arch = meta.get("general.architecture")->s;
+    // qwen35moe is also clover_moe's family: the keys carry the file's own prefix
+    const std::string p = (family == strata::ModelFamily::Qwen35Moe ? arch : std::string(strata::model_family_arch(family))) + ".";
     g = ModelGeometry{};
     g.family = family;
+    g.block_draft = arch == "clover_moe";
     // a key the file carries replaces the default; `required` keys were checked present by the guard
     auto num = [&](const char* key, int64_t& dst) {
         if (const strata::MetaValue* v = meta.get(p + key))
@@ -69,10 +72,10 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     if (family == strata::ModelFamily::Qwen35Moe) {
         // #6522: Ollama/llama.cpp GGUFs may encode attention.head_count_kv (and head_count) as a per-layer array
         // (e.g. [0,0,0,2] x 10); resolve via the shared helper so we never fall back to entry 0 or defaults.
-        std::string per_err = strata::read_qwen35moe_layer_int(meta, "qwen35moe.attention.head_count", block_count,
+        std::string per_err = strata::read_qwen35moe_layer_int(meta, p + "attention.head_count", block_count,
                                                                g.n_mtp_layers, g.qsa_interval, g.n_head);
         if (!per_err.empty()) { err = per_err; return false; }
-        per_err = strata::read_qwen35moe_layer_int(meta, "qwen35moe.attention.head_count_kv", block_count,
+        per_err = strata::read_qwen35moe_layer_int(meta, p + "attention.head_count_kv", block_count,
                                                   g.n_mtp_layers, g.qsa_interval, g.n_head_kv);
         if (!per_err.empty()) { err = per_err; return false; }
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
@@ -214,6 +217,12 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         add("ssm_a", {g.ssm_v_heads});
         add("ssm_dt.bias", {g.ssm_v_heads});
         add("ssm_norm.weight", {g.ssm_state_size});
+        if (g.block_draft) {   // the draft pass: the conv's weights to the right, the block softmax's scale and history logit
+            add("ssm_conv1d_right", {g.ssm_d_conv - 1, g.ssm_conv_channels});
+            add("ssm_bd_logit_scale", {g.ssm_v_heads});
+            add("ssm_bd_history_bias", {g.ssm_v_heads});
+            add("ssm_bd_history_c", {g.ssm_v_heads});
+        }
     } else {
         // attention (query + output gate in attn_q), also the MTP block's
         add("attn_q.weight", {N, 2 * g.n_head * g.head_dim});

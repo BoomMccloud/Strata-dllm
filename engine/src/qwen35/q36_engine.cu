@@ -35,6 +35,7 @@
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/qwen35/context_fit.hpp"
+#include "strata/qwen35/draft_gate.hpp"
 #include "strata/qwen35/engine.hpp"
 #include "strata/qwen35/sampling.hpp"
 #include "strata/qwen35/expert_info.hpp"
@@ -305,6 +306,7 @@ struct RowSel {
     const int32_t* delta = nullptr;  // device [T]
     float* const* kc = nullptr;      // device [n_sessions]: this layer's K / V base of each session
     float* const* vc = nullptr;
+    int block = 0;                   // > 0: a draft pass's rows, each sees all `block` cells from *pos0 (k_gdn_block)
     float* const* ksc = nullptr;     // --kv int8 / fp4: the same, for each session's K / V scales (null otherwise)
     float* const* vsc = nullptr;
 };
@@ -535,7 +537,7 @@ __global__ void k_attn_part(const float* q, const float* kc, const float* vc, co
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads];
     const int c = blockIdx.x, row = blockIdx.y;
     const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
-    const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
+    const int npos = rs.block ? *pos0 + rs.block : (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
     if (rs.kc) {
         kc = rs.kc[rs.slot[t]];
         vc = rs.vc[rs.slot[t]];
@@ -576,7 +578,7 @@ __global__ void k_attn_part16(const float* q, const __half* kc, const __half* vc
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads];
     const int c = blockIdx.x, row = blockIdx.y;
     const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
-    const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
+    const int npos = rs.block ? *pos0 + rs.block : (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
     if (rs.kc) {
         kc = (const __half*) rs.kc[rs.slot[t]];
         vc = (const __half*) rs.vc[rs.slot[t]];
@@ -619,7 +621,7 @@ __global__ void k_attn_part8(const float* q, const int8_t* kc, const int8_t* vc,
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads];
     const int c = blockIdx.x, row = blockIdx.y;
     const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
-    const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
+    const int npos = rs.block ? *pos0 + rs.block : (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
     if (rs.kc) {
         kc = (const int8_t*) rs.kc[rs.slot[t]];
         vc = (const int8_t*) rs.vc[rs.slot[t]];
@@ -664,7 +666,7 @@ __global__ void k_attn_part4(const float* q, const int8_t* kc, const int8_t* vc,
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads], ob[HD];
     const int c = blockIdx.x, row = blockIdx.y;
     const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
-    const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
+    const int npos = rs.block ? *pos0 + rs.block : (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
     if (rs.kc) {
         kc = (const int8_t*) rs.kc[rs.slot[t]];
         vc = (const int8_t*) rs.vc[rs.slot[t]];
@@ -722,11 +724,88 @@ __global__ void k_attn_part4(const float* q, const int8_t* kc, const int8_t* vc,
 }
 
 /// The chunks merged, times sigmoid(gate): grid (n_rows), block HD.
+/// k_attn_part / 16 / 8 (KV = KvMode) with the cache read once for up to 16 queries: a block takes one chunk of one KV head for a tile
+/// of query heads (and rows) that share it, where those kernels read it again for every head of every row.  Each query's
+/// arithmetic is theirs, in their order, so the partials are bitwise the same.  One session (no batch rows).
+/// grid (chunks, HKV * tiles of 16 / (H / HKV) rows), block 256.
+template <int KV>
+__global__ void __launch_bounds__(kChunkCells) k_attn_part_shared(const float* q, const void* kc, const void* vc, const float* ksc,
+                                                                 const float* vsc, const int32_t* pos0, int nt, int block, int H,
+                                                                 int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm,
+                                                                 float* pl) {
+    constexpr int HD = 256, NQ = 16;
+    using Cell = std::conditional_t<KV == KV_FP32, float, std::conditional_t<KV == KV_FP16, __half, int8_t>>;
+    __shared__ float qs[NQ][HD], sc[NQ][kChunkCells];
+    const int c = blockIdx.x, kvh = blockIdx.y % HKV, G = H / HKV, u0 = (int) (blockIdx.y / HKV) * NQ;
+    const int nq = min(NQ, nt * G - u0), p0 = c * kChunkCells, j = threadIdx.x, p = p0 + j;
+    // query u of the KV head: row u / G, head kvh * G + u % G
+    auto row_of = [&](int u) { return ((u0 + u) / G) * H + kvh * G + (u0 + u) % G; };
+    auto end_of = [&](int u) { return *pos0 + (block ? block : (u0 + u) / G + 1); };
+    const int npos = end_of(nq - 1);   // the tile's last row sees the most cells
+    if (p0 >= npos) return;
+    for (int u = 0; u < nq; ++u) qs[u][j] = q[(size_t) row_of(u) * HD + j];
+    __syncthreads();
+    auto val = [](Cell x) { if constexpr (KV == KV_FP16) return __half2float(x); else return (float) x; };
+    float a[NQ];
+    for (int u = 0; u < NQ; ++u) a[u] = 0.f;
+    const size_t row0 = (size_t) kvh * ctx;
+    if (p < npos) {
+        const Cell* kp = (const Cell*) kc + (row0 + p) * HD;
+        for (int i = 0; i < HD; ++i) {
+            const float k = val(kp[i]);
+#pragma unroll
+            for (int u = 0; u < NQ; ++u)
+                if (u < nq) a[u] += qs[u][i] * k;
+        }
+    }
+    const float ks = KV == KV_INT8 && p < npos ? ksc[row0 + p] : 1.f;
+    __syncthreads();
+    // block_max, exp, block_sum of every query at once, over the same tree
+    for (int u = 0; u < nq; ++u) {
+        a[u] = p < end_of(u) ? (KV == KV_INT8 ? a[u] * ks * scale : a[u] * scale) : -INFINITY;
+        sc[u][j] = a[u];
+    }
+    __syncthreads();
+    for (int s = kThreads / 2; s > 0; s >>= 1) {
+        if (j < s) for (int u = 0; u < nq; ++u) sc[u][j] = fmaxf(sc[u][j], sc[u][j + s]);
+        __syncthreads();
+    }
+    float m[NQ];
+    for (int u = 0; u < nq; ++u) m[u] = sc[u][0];
+    __syncthreads();
+    for (int u = 0; u < nq; ++u) sc[u][j] = a[u] = p < end_of(u) ? expf(a[u] - m[u]) : 0.f;
+    __syncthreads();
+    for (int s = kThreads / 2; s > 0; s >>= 1) {
+        if (j < s) for (int u = 0; u < nq; ++u) sc[u][j] += sc[u][j + s];
+        __syncthreads();
+    }
+    if (j == 0)
+        for (int u = 0; u < nq; ++u)
+            if (p0 < end_of(u)) {
+                const size_t o = (size_t) row_of(u) * n_chunk + c;
+                pm[o] = m[u];
+                pl[o] = sc[u][0];
+            }
+    __syncthreads();
+    for (int u = 0; u < nq; ++u) sc[u][j] = a[u];
+    __syncthreads();
+    for (int u = 0; u < NQ; ++u) a[u] = 0.f;
+    const Cell* vp = (const Cell*) vc + (row0 + p0) * HD + j;
+    const int n = min(kChunkCells, npos - p0);
+    for (int k = 0; k < n; ++k) {
+        const float v = val(vp[(size_t) k * HD]), vs = KV == KV_INT8 ? vsc[row0 + p0 + k] : 1.f;
+#pragma unroll
+        for (int u = 0; u < NQ; ++u)
+            if (u < nq) a[u] += (KV == KV_INT8 ? sc[u][k] * vs : sc[u][k]) * v;
+    }
+    for (int u = 0; u < nq; ++u)
+        if (p0 < end_of(u)) pacc[((size_t) row_of(u) * n_chunk + c) * HD + j] = a[u];
+}
 __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl, const float* gate,
                              const int32_t* pos0, int t0, int H, int n_chunk, float* out, RowSel rs) {
     constexpr int HD = 256;
     const int row = blockIdx.x, t = t0 + row / H, h = row % H, d = threadIdx.x;
-    const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
+    const int npos = rs.block ? *pos0 + rs.block : (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
     const int nc = (npos + kChunkCells - 1) / kChunkCells;
     float M = -INFINITY;
     for (int c = 0; c < nc; ++c) M = fmaxf(M, pm[(size_t) row * n_chunk + c]);
@@ -955,6 +1034,24 @@ __global__ void k_argmax(const float* x, int n, int32_t* out, float* pv, int32_t
     }
 }
 constexpr int kArgBlocks = 128;   // (the row stride of k_argmax's partials)
+/// The softmax probability of each row's greedy pick (k_argmax's), in k_argmax's two stages: 1 / sum exp(x - x[pick]).
+__global__ void k_pick_p(const float* x, int n, const int32_t* pick, float* pv, float* p, bool stage2) {
+    __shared__ float sh[kThreads];
+    pv += (size_t) blockIdx.y * 128;
+    float a = 0.f;
+    if (stage2) {
+        for (int i = threadIdx.x; i < n; i += kThreads) a += pv[i];
+    } else {
+        x += (size_t) blockIdx.y * n;
+        const float top = x[pick[blockIdx.y]];
+        for (int i = blockIdx.x * kThreads + threadIdx.x; i < n; i += gridDim.x * kThreads) a += __expf(x[i] - top);
+    }
+    a = block_sum(a, sh);
+    if (threadIdx.x == 0) {
+        if (stage2) p[blockIdx.y] = 1.f / a;
+        else pv[blockIdx.x] = a;
+    }
+}
 
 unsigned grid1(int64_t n, int b = kThreads) { return (unsigned) ((n + b - 1) / b); }
 
@@ -1247,6 +1344,124 @@ __global__ void __launch_bounds__(128) k_gdn_norm(const float* o_raw, const floa
 }
 
 // ------------------------------------------------------------------------------------------------ the model
+// ---- the block-diffusion draft pass (clover_moe).  One pass over a block [x, mask, ...] of T <= 8 rows, every row seeing the
+// whole block, over the conversation's committed state, which it reads and never writes: nothing is rolled back after it.
+constexpr int kBlockMaxT = 8;
+/// A GDN layer's preview of the block, in place of k_conv_seq + k_gdn_seq.  Per V head: q, k, v = SiLU(causal conv + the rows to
+/// the right), q and k L2-normed; a row's output is the softmax over the block's keys (logit_scale q.k) and one history entry
+/// (history_bias + history_c log_ratio) whose value is the committed state's readout decayed by exp(alpha); then the
+/// SiLU-gated RMS norm.  hist / state as k_conv_seq's / k_gdn_seq's; grid HV, block 256 = (q half, k half) x 128 columns.
+__global__ void __launch_bounds__(256) k_gdn_block(const float* state, const float* hist, const float* qkv, int C, const float* w,
+                                                   const float* right, const float* alpha, const float* logit_scale,
+                                                   const float* history_bias, const float* history_c, float log_ratio,
+                                                   const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int T) {
+    constexpr int S = 128, MT = kBlockMaxT, NW = 8;
+    __shared__ float qn[MT][S], kn[MT][S], v[MT][S], part[2][MT][S], red[NW][MT], wl[MT][MT + 1];
+    const int head = blockIdx.x, tid = threadIdx.x, col = tid % S, half = tid / S, warp = tid >> 5, qh = head % h_k;
+    auto warp_sum = [](float a) {
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        return a;
+    };
+    // channel c of every row: history and rows before it through w, the up to 3 rows after it through `right`
+    auto channel = [&](int c, float* out) {
+        float in[3 + MT];
+        for (int j = 0; j < 3; ++j) in[j] = hist[(size_t) c * 3 + j];
+        for (int t = 0; t < T; ++t) in[3 + t] = qkv[(size_t) t * C + c];
+        for (int t = 0; t < T; ++t) {
+            float s = 0.f;
+            for (int j = 0; j < 4; ++j) s += in[t + j] * w[(size_t) c * 4 + j];
+            for (int j = 0; j < 3 && t + 1 + j < T; ++j) s += in[4 + t + j] * right[(size_t) c * 3 + j];
+            out[t] = s / (1.0f + __expf(-s));
+        }
+    };
+    float a[MT];
+    channel((half ? h_k * S : 0) + qh * S + col, a);
+    for (int t = 0; t < T; ++t) {
+        const float ss = warp_sum(a[t] * a[t]);
+        if ((tid & 31) == 0) red[warp][t] = ss;
+    }
+    __syncthreads();
+    for (int t = 0; t < T; ++t) {
+        const int w0 = half * 4;
+        const float r = rsqrtf(red[w0][t] + red[w0 + 1][t] + red[w0 + 2][t] + red[w0 + 3][t] + eps);
+        (half ? kn : qn)[t][col] = a[t] * r;
+    }
+    if (half == 0) {
+        channel(2 * h_k * S + head * S + col, a);
+        for (int t = 0; t < T; ++t) v[t][col] = a[t];
+    }
+    __syncthreads();
+    if (tid < T * T) {   // a thread per (query, key) pair of the block
+        float d = 0.f;
+        for (int i = 0; i < S; ++i) d += qn[tid / T][i] * kn[tid % T][i];
+        wl[tid / T][tid % T] = d * logit_scale[head];
+    }
+    __syncthreads();
+    if (tid < T) {       // a thread per query's softmax
+        float* l = wl[tid];
+        l[T] = history_bias[head] + history_c[head] * log_ratio;
+        float m = l[0], n = 0.f;
+        for (int s = 1; s <= T; ++s) m = fmaxf(m, l[s]);
+        for (int s = 0; s <= T; ++s) n += l[s] = __expf(l[s] - m);
+        for (int s = 0; s <= T; ++s) l[s] /= n;
+        l[T] *= __expf(alpha[(size_t) tid * h_v + head]) * rsqrtf((float) S);
+    }
+    // the committed state's readout, half the state's rows in each half of the block
+    float o[MT] = {};
+    for (int i = half * (S / 2); i < (half + 1) * (S / 2); ++i) {
+        const float s = state[((size_t) i * h_v + head) * S + col];
+        for (int t = 0; t < T; ++t) o[t] += s * qn[t][i];
+    }
+    for (int t = 0; t < T; ++t) part[half][t][col] = o[t];
+    __syncthreads();
+    if (half == 0)
+        for (int t = 0; t < T; ++t) {
+            float r = wl[t][T] * (part[0][t][col] + part[1][t][col]);
+            for (int s = 0; s < T; ++s) r += wl[t][s] * v[s][col];
+            o[t] = r;
+            const float ss = warp_sum(r * r);
+            if ((tid & 31) == 0) red[warp][t] = ss;
+        }
+    __syncthreads();
+    if (half == 0)
+        for (int t = 0; t < T; ++t) {
+            const float ss = red[0][t] + red[1][t] + red[2][t] + red[3][t];
+            const size_t at = ((size_t) t * h_v + head) * S + col;
+            y[at] = o[t] * rsqrtf(ss / (float) S + eps) * gamma[col] * (z[at] / (1.0f + __expf(-z[at])));
+        }
+}
+/// The block's shared expert set: each row's K largest softmax probabilities summed by expert over the block, the fewest experts
+/// (largest first, the lower id on a tie) whose share reaches top_p; the others' logits become -1e30 in every row.  One block.
+__global__ void __launch_bounds__(256) k_block_coreset(float* logits, int ld, int T, int n_expert, int K_, float top_p) {
+    __shared__ float p[512], total[512], sh[kThreads];
+    const int tid = threadIdx.x;
+    for (int i = tid; i < n_expert; i += kThreads) total[i] = 0.f;
+    for (int t = 0; t < T; ++t) {
+        const float* l = logits + (size_t) t * ld;
+        float m = -INFINITY, n = 0.f;
+        for (int i = tid; i < n_expert; i += kThreads) m = fmaxf(m, l[i]);
+        m = block_max(m, sh);
+        for (int i = tid; i < n_expert; i += kThreads) n += p[i] = __expf(l[i] - m);
+        n = block_sum(n, sh);
+        for (int i = tid; i < n_expert; i += kThreads) {
+            int rank = 0;
+            for (int e = 0; e < n_expert; ++e) rank += p[e] > p[i] || (p[e] == p[i] && e < i);
+            if (rank < K_) total[i] += p[i] / n;
+        }
+        __syncthreads();
+    }
+    float n = 0.f;
+    for (int i = tid; i < n_expert; i += kThreads) n += total[i];
+    n = block_sum(n, sh);
+    for (int i = tid; i < n_expert; i += kThreads) {
+        float before = 0.f;
+        for (int e = 0; e < n_expert; ++e)
+            if (total[e] > total[i] || (total[e] == total[i] && e < i)) before += total[e];
+        if (total[i] > 0.f && before < top_p * n) continue;
+        for (int t = 0; t < T; ++t) logits[(size_t) t * ld + i] = -1e30f;
+    }
+}
+
 struct Mat {
     const uint8_t* d = nullptr;   // device, GGUF blocks
     int type = -1;
@@ -1259,6 +1474,7 @@ struct Layer {
     // GDN
     Mat qkv, zg, ssm_out;
     const float *alpha = nullptr, *beta = nullptr, *dt = nullptr, *ssm_a = nullptr, *conv = nullptr, *ssm_norm = nullptr;
+    const float *bd_right = nullptr, *bd_scale = nullptr, *bd_bias = nullptr, *bd_c = nullptr;   // the draft pass's (k_gdn_block)
     // attention
     Mat wq, wk, wv, wo;
     const float *q_norm = nullptr, *k_norm = nullptr;
@@ -1288,6 +1504,10 @@ struct Model {
     // attention + MoE layer, shared_head_norm, the main head
     bool has_mtp = false;
     Layer mtp;
+    // the block-diffusion draft pass (g.block_draft): the mask token, the shared expert set's share, the block size history_c is relative to
+    int bd_mask = -1;
+    float bd_top_p = 0.f, bd_ref = 32.f, bd_least = 0.2f;
+    size_t bd_skip0 = 0, bd_skip1 = 0;   // the draft pass leaves out layers [bd_skip0, bd_skip1)
     Mat eh_proj;
     const float *mtp_enorm = nullptr, *mtp_hnorm = nullptr, *mtp_shnorm = nullptr;
     int64_t top_k = 8;
@@ -1400,10 +1620,24 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         err = "a geometry this driver's kernels do not take (head 256, state 128, conv 4, <= 512 experts, top-k <= 15)";
         return false;
     }
-    const std::string p = "qwen35moe.";
+    const std::string p = gm.meta().get("general.architecture")->s + ".";
     if (const strata::MetaValue* v = gm.meta().get(p + "attention.layer_norm_rms_epsilon")) m.eps = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.freq_base")) m.rope_base = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
+    if (g.block_draft) {
+        const strata::MetaValue *mask = gm.meta().get("tokenizer.ggml.mask_token_id"), *ref = gm.meta().get(p + "ssm.bd_reference_block_size");
+        if (const strata::MetaValue* v = gm.meta().get(p + "expert_block_coreset_top_p")) m.bd_top_p = (float) v->num();
+        if (!mask || !ref || (int64_t) mask->u >= g.n_vocab || ref->u == 0) {
+            err = "the block-diffusion draft pass needs tokenizer.ggml.mask_token_id and " + p + "ssm.bd_reference_block_size";
+            return false;
+        }
+        m.bd_mask = (int) mask->u;
+        m.bd_ref = (float) ref->u;
+        // a rougher pass than the checkpoint's own drafts more tokens a second: a smaller expert set, the middle fifth of the layers left out
+        m.bd_top_p = std::min(m.bd_top_p, 0.7f);
+        m.bd_skip0 = (size_t) (2 * g.n_layers / 5);
+        m.bd_skip1 = (size_t) (3 * g.n_layers / 5);
+    }
     uint64_t bytes = 0;
     auto find = [&](const std::string& name, size_t& s) -> const strata::TensorInfo* {
         const strata::TensorInfo* t = gm.find(name, &s);
@@ -1448,6 +1682,21 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
             m.packed.emplace_back(d, pd, (size_t) nb);
             bytes += nb;
         }
+        // Clover: the lossless plane copies of Q4_K / Q6_K the decode kernels read instead (on by default on a GB10), bitwise the
+        // same outputs.  Its windows read every dense matrix twice a round
+        const bool q6 = w.type == 14 && K::native_q6_k_packed_enabled(), q45 = (w.type == 12 || w.type == 13) && K::native_q45_k_packed_enabled();
+        if (g.block_draft && (q6 || q45) && w.n_in % 256 == 0) {
+            const size_t pb = q6 ? K::native_q6_k_packed_bytes(w.n_in, w.n_out) : K::native_q45_k_packed_bytes(w.type, w.n_in, w.n_out);
+            std::vector<uint8_t> h(pb);
+            if (q6) K::native_q6_k_pack_host(gm.shard(s).tensor_data(*t), h.data(), w.n_in, w.n_out);
+            else K::native_q45_k_pack_host(w.type, gm.shard(s).tensor_data(*t), h.data(), w.n_in, w.n_out);
+            uint8_t* pd = nullptr;
+            CK(cudaMalloc(&pd, pb));
+            CK(cudaMemcpy(pd, h.data(), pb, cudaMemcpyHostToDevice));
+            if (q6) K::native_q6_k_packed_register(d, pd, w.n_in, w.n_out);
+            else K::native_q45_k_packed_register(w.type, d, pd, w.n_in, w.n_out);
+            bytes += pb;
+        }
         return w;
     };
     auto L = [](int64_t l, const char* s) { return "blk." + std::to_string(l) + "." + s; };
@@ -1472,6 +1721,12 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
             y.ssm_a = f32(L(l, "ssm_a"));
             y.conv = f32(L(l, "ssm_conv1d.weight"));
             y.ssm_norm = f32(L(l, "ssm_norm.weight"));
+            if (g.block_draft) {
+                y.bd_right = f32(L(l, "ssm_conv1d_right"));
+                y.bd_scale = f32(L(l, "ssm_bd_logit_scale"));
+                y.bd_bias = f32(L(l, "ssm_bd_history_bias"));
+                y.bd_c = f32(L(l, "ssm_bd_history_c"));
+            }
         } else {
             y.wq = mat(L(l, "attn_q.weight"));
             y.wk = mat(L(l, "attn_k.weight"));
@@ -2705,6 +2960,7 @@ struct Engine {
         }
     }
 
+    bool block_pass = false;   // the layers run a block-diffusion draft pass (self_draft): the whole block visible, no state written
     /// One layer for T rows: x (the residual) += mixer(h); then MoE; x += moe; `hout` = rms(x) * wn (the next norm).
     /// `li` indexes the layer's state; positions *dpos .. + T - 1 (device), p0 the same on the host (eager grids);
     /// `verify`: a verify window - the GDN state is read, not written (commit() writes it for the kept rows).
@@ -2731,7 +2987,10 @@ struct Engine {
                 f32mm(L.beta, h, be_b, N, HV, T);
                 k_gdn_gb<<<grid1((int64_t) HV * T), kThreads, 0, st>>>(al_b, L.dt, L.ssm_a, be_b, HV, T);
             }
-            if (rows_mode) {   // batch rows: a slot's rows (one, or a verify window's two) in sequence on its own state
+            if (block_pass) {
+                k_gdn_block<<<HV, 256, 0, st>>>(S[li], conv[li], qkv_b, C, L.conv, L.bd_right, al_b, L.bd_scale, L.bd_bias, L.bd_c,
+                                                logf((float) T / m->bd_ref), z, L.ssm_norm, m->eps, gdn_y, HK, HV, T);
+            } else if (rows_mode) {   // batch rows: a slot's rows (one, or a verify window's two) in sequence on its own state
                 k_conv_seq<<<dim3(C / 128, rows_G), 128, 0, st>>>(nullptr, qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, 1,
                                                                   !verify, d_conv_tab + li * n_sess, d_gslot, d_grow0, d_gcnt);
                 k_gdn_seq<<<dim3(HV, rows_G), dim3(128, 4), 0, st>>>(nullptr, hc_b, C, al_b, be_b, z, L.ssm_norm, m->eps,
@@ -2762,6 +3021,7 @@ struct Engine {
             apply(L.wk, xq, kx, T);
             apply(L.wv, xq, vx, T);
             RowSel rs;
+            if (block_pass) rs.block = T;
             if (rows_mode) {
                 rs.cell = d_rcell;
                 rs.slot = d_rslot;
@@ -2864,7 +3124,19 @@ struct Engine {
                     const int nc = graph_mode ? n_chunk
                                               : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
                     // --kv picks the reader that matches the store (fp32 is the original kernel)
-                    if (kv_mode == KV_FP32)
+                    if (g.block_draft && !rows_mode && T <= rows_per && kv_mode != KV_Q4) {
+                        const dim3 sg(nc, HKV * ((nt * (H / HKV) + 15) / 16));
+                        const float sq = 1.0f / sqrtf((float) HD);
+                        if (kv_mode == KV_FP32)
+                            k_attn_part_shared<KV_FP32><<<sg, kChunkCells, 0, st>>>(q, kc[li], vc[li], nullptr, nullptr, dpos, nt, rs.block, H, HKV,
+                                                                                    ctx, sq, n_chunk, pacc, pm, pl);
+                        else if (kv_mode == KV_FP16)
+                            k_attn_part_shared<KV_FP16><<<sg, kChunkCells, 0, st>>>(q, kc[li], vc[li], nullptr, nullptr, dpos, nt, rs.block, H, HKV,
+                                                                                    ctx, sq, n_chunk, pacc, pm, pl);
+                        else
+                            k_attn_part_shared<KV_INT8><<<sg, kChunkCells, 0, st>>>(q, kc[li], vc[li], ksc[li], vsc[li], dpos, nt, rs.block, H, HKV,
+                                                                                    ctx, sq, n_chunk, pacc, pm, pl);
+                    } else if (kv_mode == KV_FP32)
                         k_attn_part<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : kc[li],
                                                                              rows_mode ? nullptr : vc[li], dpos, t0, H, HKV,
                                                                              ctx, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
@@ -2899,6 +3171,9 @@ struct Engine {
         const bool ext = one || (fast_k && std::getenv("STRATA_Q36_NO_EXT") == nullptr && !verify_k && T <= kGemmT && g.n_expert == 256 && Kp == 8);
         if (ext) f32mm(L.router_ext, h, logits_r, N, (int) g.n_expert + 1, T);
         else f32mm(L.router, h, logits_r, N, (int) g.n_expert, T);
+        if (block_pass && m->bd_top_p > 0.f)
+            k_block_coreset<<<1, kThreads, 0, st>>>(logits_r, ext ? (int) g.n_expert + 1 : (int) g.n_expert, T, (int) g.n_expert, Kp,
+                                                    m->bd_top_p);
         // the hybrid rows path: a batch of up to hybrid_t rows; when only the MTP block is hybrid, its every batch
         // (its prompt pass too: no staging buffers then)
         const bool hy_rows = lhy(li) && (T <= hybrid_t || !main_hybrid);
@@ -3037,9 +3312,11 @@ struct Engine {
         if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(x, d_img, d_map, N);   // a picture's cells take its rows
         k_rms<<<T, kThreads, 0, st>>>(x, m->layers[0].attn_norm, h, N, m->eps);   // later layers: from k_moe_out
         for (size_t l = 0; l < m->layers.size(); ++l) {
-            const bool last = l + 1 == m->layers.size();
-            layer(m->layers[l], l, T, p0, pos0, graph_mode, verify, last ? m->out_norm : m->layers[l + 1].attn_norm,
+            const size_t nx = block_pass && l + 1 == m->bd_skip0 ? m->bd_skip1 : l + 1;   // the draft pass leaves out some layers
+            const bool last = nx == m->layers.size();
+            layer(m->layers[l], l, T, p0, pos0, graph_mode, verify, last ? m->out_norm : m->layers[nx].attn_norm,
                   last ? hmain : h);
+            l = nx - 1;
         }
         if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
     }
@@ -3950,6 +4227,33 @@ struct Engine {
     /// the MTP seed rows of a prompt chunk: a buffer the block's own forward does not use (`moe_out`, [tmax][N])
     float* mtp_seed() { return moe_out; }
 
+    /// The model's own drafts for the D cells after x (clover_moe): one pass over [x, mask x D]; row j's pick is the draft of
+    /// the token at its own cell.  The K / V it leaves in those cells are the verify window's to overwrite.
+    strata::qwen35::DraftGate pace;
+    float* pick_p = nullptr;   // device [kVerify]: the draft pass's probability of each pick
+    void self_draft(int x_tok, int D, std::vector<int32_t>& drafts) {
+        if (!pick_p) pick_p = dalloc(kVerify);
+        const int T = D + 1;
+        CK(cudaStreamSynchronize(st));
+        for (int i = 0; i < T; ++i) hpin[16 + i] = i ? m->bd_mask : x_tok;
+        hpin[1] = (int32_t) pos;
+        CK(cudaMemcpyAsync(tok, hpin + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+        block_pass = true;
+        graph_run(gs().gm1, [&] {
+            forward(T, pos, T, use_graph, false);
+            k_pick_p<<<dim3(kArgBlocks, T), kThreads, 0, st>>>(logits, (int) m->g.n_vocab, pick, amv, pick_p, false);
+            k_pick_p<<<dim3(1, T), kThreads, 0, st>>>(nullptr, kArgBlocks, pick, amv, pick_p, true);
+        });
+        block_pass = false;
+        CK(cudaMemcpyAsync(hpin + 2, pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(hpin + 32, pick_p, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        float p[kVerify];
+        std::memcpy(p, hpin + 32, sizeof p);
+        drafts.assign(hpin + 3, hpin + 3 + strata::qwen35::DraftGate::keep(p + 1, D, m->bd_least));
+    }
+
     /// One speculative step with D MTP drafts (greedy): `x` is the next token (decided, not processed); `fix` the
     /// tokens of the rows the block must redo first (the drafts the last window accepted, seeded by hmain rows
     /// 0 .. fix.size() - 1 of that window).  Drafts d1 .. dD, then the window [x, d1 .. dD] through the main model;
@@ -3958,8 +4262,12 @@ struct Engine {
     /// stopped mid-answer leaves the state at the tokens it has shown: a conversation that continues from them (the server's
     /// hand-over of a stopped request to a batch slot) reuses it instead of reading them again.
     int spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::vector<int32_t>& drafts, int32_t* picks,
-                  const std::atomic<bool>* cancel = nullptr) {
+                  const std::atomic<bool>* cancel = nullptr, const std::function<int(int)>& decide = nullptr) {
         const int N = (int) m->g.n_embd;
+        if (m->g.block_draft) {
+            self_draft(x_tok, D, drafts);
+            return verify_step(x_tok, (int) drafts.size(), drafts, picks, cancel, decide);
+        }
         if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
         const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
         CK(cudaStreamSynchronize(st));
@@ -3995,7 +4303,13 @@ struct Engine {
             CK(cudaStreamSynchronize(st));
             drafts[(size_t) d] = hpin[2];
         }
-        // the verify window
+        return verify_step(x_tok, D, drafts, picks, cancel, decide);
+    }
+    /// The verify window [x, d1 .. dD] of spec_step.  `decide(i)`: the token after row i when it is not the greedy pick (a sampled
+    /// or penalised request); called for rows 0 .. a in order, once each, so the text is the one a token at a time gives.
+    int verify_step(int x_tok, int D, const std::vector<int32_t>& drafts, int32_t* picks, const std::atomic<bool>* cancel,
+                    const std::function<int(int)>& decide) {
+        const int N = (int) m->g.n_embd;
         const int T = D + 1;
         hpin[16] = x_tok;
         for (int d = 0; d < D; ++d) hpin[17 + d] = drafts[(size_t) d];
@@ -4008,7 +4322,10 @@ struct Engine {
         CK(cudaMemcpyAsync(hpin + 2, pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
         int a = 0;
-        while (a < D && hpin[2 + a] == drafts[(size_t) a]) ++a;
+        for (;; ++a) {
+            if (decide) hpin[2 + a] = decide(a);
+            if (a == D || hpin[2 + a] != drafts[(size_t) a]) break;
+        }
         if (cancel != nullptr && cancel->load()) a = 0;
         for (int i = 0; i <= a; ++i) picks[i] = hpin[2 + i];
         commit(a + 1);
@@ -4039,6 +4356,15 @@ struct Engine {
             std::vector<int32_t> fix, drafts;
             int32_t picks[16];
             spec_step(filler, fix, mtp_d, drafts, picks);
+            if (m->g.block_draft) {   // the window's length varies: every one's graph, then a plain step's time
+                for (int d = 0; d <= mtp_d; ++d) verify_step(filler, d, std::vector<int32_t>((size_t) d, filler), picks, nullptr, nullptr);
+                for (int i = 0; i < 4; ++i) {
+                    const auto t = Clock::now();
+                    process(&filler, 1, [](int64_t) {});
+                    (void) greedy();
+                    if (i > 0) pace.plain_step(ms_since(t));
+                }
+            }
         }
         CK(cudaStreamSynchronize(st));
         warming = false;
@@ -4058,9 +4384,9 @@ struct Engine {
         CK(cudaStreamSynchronize(st));
         return hpin[2];
     }
-    void host_logits(std::vector<float>& out) {
+    void host_logits(std::vector<float>& out, int row = 0) {
         out.resize((size_t) m->g.n_vocab);
-        CK(cudaMemcpyAsync(out.data(), logits, out.size() * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(out.data(), logits + (size_t) row * m->g.n_vocab, out.size() * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
     }
 };
@@ -5178,9 +5504,11 @@ struct Serve {
         // text); sampled ones, and requests beside others, one token at a time
         // (STRATA_Q36_MTP_SAMPLED=1: opt-in toggle allowing sampled requests to utilize MTP speculative drafting)
         static const bool mtp_sampled = std::getenv("STRATA_Q36_MTP_SAMPLED") != nullptr && std::string(std::getenv("STRATA_Q36_MTP_SAMPLED")) != "0";
-        const bool spec = E.mtp_d > 0 && (!smp.needs_logits() || mtp_sampled) && !adm;
+        const bool self = E.m->g.block_draft;   // its verify window decides every token as a step alone would, sampled ones too
+        const bool spec = E.mtp_d > 0 && (!smp.needs_logits() || mtp_sampled || self) && !adm;
         std::vector<int32_t> fix, drafts;
         int32_t picks[16];
+        E.pace.begin_request();
         int nx = smp.needs_logits() ? -1 : E.greedy();
         if (adm) {
             if (smp.needs_logits()) {
@@ -5235,9 +5563,21 @@ struct Serve {
             };
             if (!emit(nx)) break;
             if (n_active > 0) window();
-            if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx) {
-                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop);
-                offered += E.mtp_d;
+            if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx && (!self || E.pace.draft())) {
+                const auto r0 = Clock::now();
+                std::function<int(int)> decide;
+                std::vector<int32_t> seen;
+                if (self && smp.needs_logits()) {
+                    seen = hist;
+                    decide = [&](int row) {
+                        E.host_logits(lg, row);
+                        seen.push_back(sample(lg, smp, seen, rng));
+                        return (int) seen.back();
+                    };
+                }
+                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop, decide);
+                if (self) E.pace.round(a + 1, ms_since(r0));
+                offered += (long long) drafts.size();
                 accepted += a;
                 // the state now holds x and every accepted draft, whether or not the answer ends inside them (an end of
                 // answer, max_new): the held tokens say so, so a later request that continues this conversation matches them
@@ -5256,7 +5596,12 @@ struct Serve {
             }
             if (E.pos + 1 > E.ctx) break;
             const int32_t one = nx;
+            const auto p0 = Clock::now();
             E.process(&one, 1, [](int64_t) {});
+            if (self && spec && n_active == 0) {
+                CK(cudaStreamSynchronize(E.st));
+                E.pace.plain_step(ms_since(p0));
+            }
             ss.live.push_back(nx);
             fix.clear();
             if (!smp.needs_logits()) nx = E.greedy();
@@ -5553,11 +5898,15 @@ int strata::qwen35::run(int argc, char** argv) {
         }
     } report{E};
     E.reset();
-    E.mtp_d = m.has_mtp ? mtp_d : 0;
+    E.mtp_d = m.has_mtp || m.g.block_draft ? mtp_d : 0;
+    if (m.g.block_draft && E.mtp_d > 0 && m.hybrid) {
+        std::fprintf(stderr, "strata-q36: --mtp needs every expert in VRAM for this model's own draft pass: ignored\n");
+        E.mtp_d = 0;
+    }
     if (draft_vocab < 0 && std::getenv("STRATA_Q36_DRAFT_VOCAB") != nullptr) draft_vocab = std::atoi(std::getenv("STRATA_Q36_DRAFT_VOCAB"));
     E.draft_n = std::max(0, draft_vocab);
-    E.bmtp = (batch_mtp || (std::getenv("STRATA_BATCH_MTP") != nullptr && std::string(std::getenv("STRATA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
-    if (batch_mtp && !E.bmtp) std::fprintf(stderr, "strata-q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
+    E.bmtp = (batch_mtp || (std::getenv("STRATA_BATCH_MTP") != nullptr && std::string(std::getenv("STRATA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0 && m.has_mtp;
+    if (batch_mtp && !E.bmtp) std::fprintf(stderr, "strata-q36: --batch-mtp needs --batch N (2 or more), --mtp N and a file with an MTP block: ignored\n");
     if (warm) E.warmup();
     if (serve_mode) return serve(E);
     if (bench_pp > 0 || bench_tg > 0) {
@@ -5620,7 +5969,7 @@ int strata::qwen35::run(int argc, char** argv) {
             gen.push_back(nx);
             if ((int) gen.size() >= n_gen) break;
             const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks);
-            offered += E.mtp_d;
+            offered += (long long) drafts.size();
             accepted += a;
             fix.assign(drafts.begin(), drafts.begin() + a);
             for (int i = 0; i < a && (int) gen.size() < n_gen; ++i) gen.push_back(drafts[(size_t) i]);

@@ -1491,6 +1491,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(qwen35_sampling_test src/qwen35/sampling_test.cpp)
   target_include_directories(qwen35_sampling_test PRIVATE include)
   add_test(NAME qwen35_sampling_test COMMAND qwen35_sampling_test)
+  # when a block-diffusion draft pass pays (clover_moe); header-only, CPU
+  add_executable(qwen35_draft_gate_test src/qwen35/draft_gate_test.cpp)
+  target_include_directories(qwen35_draft_gate_test PRIVATE include)
+  add_test(NAME qwen35_draft_gate_test COMMAND qwen35_draft_gate_test)
 
   # The GPU test runs ON THE TARGET PC. `--selftest` allocates
   # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -

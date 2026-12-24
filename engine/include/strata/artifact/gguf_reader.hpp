@@ -784,7 +784,7 @@ inline bool meta_is_int_type(MetaType t) {
 /// Validates length == `block_count`, checks that every trunk full-attention layer (`l % interval == interval - 1`) has
 /// a positive entry, requires all non-zero entries to agree, and never blindly reads entry 0.
 /// Returns "" on success (writing `out`), or a precise error message.
-inline std::string read_qwen35moe_layer_int(const GgufFile& g, const char* key, int64_t block_count,
+inline std::string read_qwen35moe_layer_int(const GgufFile& g, const std::string& key, int64_t block_count,
                                             int64_t n_mtp_layers, int64_t full_attn_interval, int64_t& out) {
     const MetaValue* v = g.get(key);
     if (!v) return std::string("missing ") + key;
@@ -828,36 +828,37 @@ inline std::string read_qwen35moe_layer_int(const GgufFile& g, const char* key, 
 /// of length `block_count` (#6522), tolerates `qwen35moe.feed_forward_length == 0` for MoE-only checkpoints, and treats
 /// `qwen35moe.nextn_predict_layers` as optional (defaulting to 0 when absent).
 inline std::string check_architecture_qwen35moe(const GgufFile& g) {
+    const std::string p = g.get("general.architecture")->s + ".";   // qwen35moe, or clover_moe (the same keys)
     static const char* const scalar_keys[] = {
-        "qwen35moe.block_count", "qwen35moe.embedding_length",
-        "qwen35moe.attention.key_length", "qwen35moe.attention.value_length",
-        "qwen35moe.expert_count", "qwen35moe.expert_used_count", "qwen35moe.expert_feed_forward_length",
-        "qwen35moe.expert_shared_feed_forward_length", "qwen35moe.ssm.conv_kernel", "qwen35moe.ssm.state_size",
-        "qwen35moe.ssm.group_count", "qwen35moe.ssm.time_step_rank", "qwen35moe.ssm.inner_size",
-        "qwen35moe.full_attention_interval",
+        "block_count", "embedding_length",
+        "attention.key_length", "attention.value_length",
+        "expert_count", "expert_used_count", "expert_feed_forward_length",
+        "expert_shared_feed_forward_length", "ssm.conv_kernel", "ssm.state_size",
+        "ssm.group_count", "ssm.time_step_rank", "ssm.inner_size",
+        "full_attention_interval",
     };
     for (const char* k : scalar_keys) {
-        const MetaValue* v = g.get(k);
-        if (!v) return std::string("missing ") + k;
-        if (!v->is_num()) return std::string(k) + " is not a number";
+        const MetaValue* v = g.get(p + k);
+        if (!v) return "missing " + p + k;
+        if (!v->is_num()) return p + k + " is not a number";
     }
-    const MetaValue* nl = g.get("qwen35moe.block_count");
+    const MetaValue* nl = g.get(p + "block_count");
     const int64_t block_count = (int64_t) nl->u;
-    if (block_count <= 0) return "qwen35moe.block_count must be positive";
+    if (block_count <= 0) return p + "block_count must be positive";
     int64_t n_mtp = 0;
-    if (const MetaValue* mtp = g.get("qwen35moe.nextn_predict_layers")) {
-        if (!mtp->is_num()) return "qwen35moe.nextn_predict_layers is not a number";
-        if (mtp->u >= nl->u) return "qwen35moe.nextn_predict_layers is not smaller than qwen35moe.block_count";
+    if (const MetaValue* mtp = g.get(p + "nextn_predict_layers")) {
+        if (!mtp->is_num()) return p + "nextn_predict_layers is not a number";
+        if (mtp->u >= nl->u) return p + "nextn_predict_layers is not smaller than " + p + "block_count";
         n_mtp = (int64_t) mtp->u;
     }
-    const int64_t interval = (int64_t) g.get("qwen35moe.full_attention_interval")->u;
+    const int64_t interval = (int64_t) g.get(p + "full_attention_interval")->u;
     if (interval < 2)
-        return "qwen35moe.full_attention_interval must be at least 2 (the GDN / attention pattern)";
+        return p + "full_attention_interval must be at least 2 (the GDN / attention pattern)";
     // attention.head_count and attention.head_count_kv may be scalars or per-layer arrays of length block_count (#6522)
     int64_t hc = 0, hkv = 0;
-    std::string err = read_qwen35moe_layer_int(g, "qwen35moe.attention.head_count", block_count, n_mtp, interval, hc);
+    std::string err = read_qwen35moe_layer_int(g, p + "attention.head_count", block_count, n_mtp, interval, hc);
     if (!err.empty()) return err;
-    err = read_qwen35moe_layer_int(g, "qwen35moe.attention.head_count_kv", block_count, n_mtp, interval, hkv);
+    err = read_qwen35moe_layer_int(g, p + "attention.head_count_kv", block_count, n_mtp, interval, hkv);
     if (!err.empty()) return err;
     // MoE-only checkpoints may carry feed_forward_length = 0 (scalar or zero array); tolerate it explicitly.
     return {};

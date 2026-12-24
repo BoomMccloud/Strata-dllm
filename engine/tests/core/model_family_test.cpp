@@ -75,7 +75,9 @@ std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
                           fixture::u32(p + "ssm.time_step_rank", d.v_heads),
                           fixture::u32(p + "ssm.inner_size", d.inner),
                           fixture::u32(p + "full_attention_interval", d.interval)};
-    if (std::string(arch) == "qwen35moe") {
+    if (std::string(arch) == "clover_moe") {
+        // the qwen35moe keys, no MTP block
+    } else if (std::string(arch) == "qwen35moe") {
         kv.push_back(fixture::u32(p + "nextn_predict_layers", d.nextn));
     } else {
         kv.push_back(fixture::u32(p + "hyper_connection.count", d.hc));
@@ -115,7 +117,7 @@ std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, u
     strata::core::ModelGeometry g;
     int64_t k = 0;
     std::string err;
-    if (std::string(arch) == "qwen35moe") {
+    if (std::string(arch) == "qwen35moe" || std::string(arch) == "clover_moe") {
         if (!geometry_of(meta, g, k, err)) return "geometry: " + err;
     } else {
         // the qwen4exp guard pins Flash-Next's own block count and widths, so the tiny model's geometry is set here
@@ -324,6 +326,37 @@ int main(int argc, char** argv) {
         fixture::write(wp, metadata("qwen35moe", wrong, 8), {});
         check(!geometry_of(wp, f, k, err) && err.find("ssm.inner_size") != std::string::npos,
               "an inconsistent ssm.inner_size is refused");
+    }
+    {
+        // Clover-35B-A3B (clover_moe): Qwen3.6's layers under its own key prefix, no MTP block, the draft pass's tensors
+        Dims clover = kQwen36, tiny = kTiny36;
+        clover.block_count = 40;
+        tiny.block_count = 4;
+        const fs::path cm = d.path / "clover.gguf";
+        fixture::write(cm, metadata("clover_moe", clover, 8), {});
+        strata::core::ModelGeometry g;
+        int64_t k = 0;
+        std::string err;
+        const bool ok = geometry_of(cm, g, k, err);
+        check(ok && g.family == strata::ModelFamily::Qwen35Moe && g.block_draft && g.n_layers == 40 && g.n_mtp_layers == 0 &&
+                  g.n_embd == 2048 && k == 8 && g.ssm_conv_channels == 8192,
+              "clover_moe: Qwen3.6's geometry from its own keys, with a draft pass" + (ok ? std::string() : ": " + err));
+        std::vector<Kv> kv = metadata("clover_moe", clover, 8);
+        for (auto it = kv.begin(); it != kv.end(); ++it)
+            if (it->key == "clover_moe.ssm.time_step_rank") { kv.erase(it); break; }
+        const fs::path miss = d.path / "clover-miss.gguf";
+        fixture::write(miss, kv, {});
+        check(strata::check_architecture(strata::GgufFile(miss.string())).find("clover_moe.ssm.time_step_rank") != std::string::npos,
+              "a clover_moe file without ssm.time_step_rank is refused, naming its own key");
+        check(layout_error(d.path, "clover_moe", tiny, 16, nullptr).empty(), "a complete tiny clover_moe file passes the layout check");
+        check(layout_error(d.path, "clover_moe", tiny, 16, [](std::vector<Tensor>& ts) {
+                  for (auto it = ts.begin(); it != ts.end(); ++it)
+                      if (it->name == "blk.1.ssm_bd_logit_scale") { ts.erase(it); return; }
+              }).find("blk.1.ssm_bd_logit_scale") != std::string::npos,
+              "a clover_moe file without a draft-pass tensor is refused, naming it");
+        const fs::path q = d.path / "q36nobd.gguf";
+        fixture::write(q, metadata("qwen35moe", kQwen36, 8), {});
+        check(geometry_of(q, g, k, err) && !g.block_draft, "qwen35moe has no draft pass");
     }
     {
         // the layout tables
