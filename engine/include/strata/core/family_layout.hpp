@@ -18,6 +18,7 @@
 #include "strata/artifact/model_family.hpp"
 #include "strata/core/geometry.hpp"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <set>
@@ -37,7 +38,14 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     const std::string p = (family == strata::ModelFamily::Qwen35Moe ? arch : std::string(strata::model_family_arch(family))) + ".";
     g = ModelGeometry{};
     g.family = family;
-    g.block_draft = arch == "clover_moe";
+    if (arch == "clover_moe")   // some of its files leave the draft pass's tensors out: those run without drafts
+        for (const strata::TensorInfo& t : meta.tensors()) {
+            const bool hub = t.name.find(".ssm_bd_logit_scale.weight") != std::string::npos;
+            if (!hub && t.name.find(".ssm_bd_logit_scale") == std::string::npos) continue;
+            g.block_draft = true;
+            g.bd_hub_names = hub;
+            break;
+        }
     // a key the file carries replaces the default; `required` keys were checked present by the guard
     auto num = [&](const char* key, int64_t& dst) {
         if (const strata::MetaValue* v = meta.get(p + key))
@@ -176,6 +184,13 @@ struct TensorWant {
     std::vector<int64_t> shape;
 };
 
+/// The draft pass's tensors in a GDN layer: the conv's weights to the right, the logit scale, the history logit's bias and slope.
+inline const std::array<const char*, 4>& block_draft_names(const ModelGeometry& g) {
+    static const std::array<const char*, 4> dllm = {"ssm_conv1d_right", "ssm_bd_logit_scale", "ssm_bd_history_bias", "ssm_bd_history_c"};
+    static const std::array<const char*, 4> hub = {"ssm_conv1d.weight_right", "ssm_bd_logit_scale.weight", "ssm_bd_history.bias", "ssm_bd_history.weight"};
+    return g.bd_hub_names ? hub : dllm;
+}
+
 /// Every tensor of layer `layer` (kind from `layer_kind`), by family.
 inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t layer) {
     const LayerKind kind = layer_kind(g, layer);
@@ -218,10 +233,9 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         add("ssm_dt.bias", {g.ssm_v_heads});
         add("ssm_norm.weight", {g.ssm_state_size});
         if (g.block_draft) {   // the draft pass: the conv's weights to the right, the block softmax's scale and history logit
-            add("ssm_conv1d_right", {g.ssm_d_conv - 1, g.ssm_conv_channels});
-            add("ssm_bd_logit_scale", {g.ssm_v_heads});
-            add("ssm_bd_history_bias", {g.ssm_v_heads});
-            add("ssm_bd_history_c", {g.ssm_v_heads});
+            const auto& bd = block_draft_names(g);
+            add(bd[0], {g.ssm_d_conv - 1, g.ssm_conv_channels});
+            for (size_t i = 1; i < bd.size(); ++i) add(bd[i], {g.ssm_v_heads});
         }
     } else {
         // attention (query + output gate in attn_q), also the MTP block's

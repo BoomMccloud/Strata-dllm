@@ -58,6 +58,7 @@ struct ModelGeometry {
     int64_t n_ff_shexp = 640;       ///< the shared expert's FFN width (qwen4exp: equal to n_ff, read_geometry checks)
     ModelFamily family = ModelFamily::Qwen4Exp;
     bool block_draft = false;       ///< the GDN layers carry a block-diffusion draft pass's tensors (clover_moe)
+    bool bd_hub_names = false;      ///< ... under the names of Diffuspace's own GGUFs (ssm_bd_history.bias), not dllm.cpp's (ssm_bd_history_bias)
     int64_t n_mtp_layers = 0;       ///< MTP blocks inside the model file, after the trunk (qwen35moe: blk.40)
 
     constexpr bool has_indexer() const { return idx_q_heads > 0; }              ///< false: dense attention only

@@ -111,9 +111,11 @@ bool geometry_of(const fs::path& p, strata::core::ModelGeometry& g, int64_t& k, 
 }
 
 std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, uint64_t vocab,
-                         void (*mutate)(std::vector<Tensor>&)) {
+                         void (*mutate)(std::vector<Tensor>&), const char* draft = nullptr) {
     const fs::path meta = dir / "meta.gguf";
-    fixture::write(meta, metadata(arch, d, vocab), {});
+    std::vector<Tensor> first;   // the tensor that tells a clover_moe file's draft pass and its naming
+    if (draft) first.push_back({draft, {d.v_heads}, F32, 1});
+    fixture::write(meta, metadata(arch, d, vocab), first);
     strata::core::ModelGeometry g;
     int64_t k = 0;
     std::string err;
@@ -333,12 +335,13 @@ int main(int argc, char** argv) {
         clover.block_count = 40;
         tiny.block_count = 4;
         const fs::path cm = d.path / "clover.gguf";
-        fixture::write(cm, metadata("clover_moe", clover, 8), {});
+        const char *dllm = "blk.0.ssm_bd_logit_scale", *hub = "blk.0.ssm_bd_logit_scale.weight";
+        fixture::write(cm, metadata("clover_moe", clover, 8), {{dllm, {32}, F32, 1}});
         strata::core::ModelGeometry g;
         int64_t k = 0;
         std::string err;
         const bool ok = geometry_of(cm, g, k, err);
-        check(ok && g.family == strata::ModelFamily::Qwen35Moe && g.block_draft && g.n_layers == 40 && g.n_mtp_layers == 0 &&
+        check(ok && g.family == strata::ModelFamily::Qwen35Moe && g.block_draft && !g.bd_hub_names && g.n_layers == 40 && g.n_mtp_layers == 0 &&
                   g.n_embd == 2048 && k == 8 && g.ssm_conv_channels == 8192,
               "clover_moe: Qwen3.6's geometry from its own keys, with a draft pass" + (ok ? std::string() : ": " + err));
         std::vector<Kv> kv = metadata("clover_moe", clover, 8);
@@ -348,12 +351,23 @@ int main(int argc, char** argv) {
         fixture::write(miss, kv, {});
         check(strata::check_architecture(strata::GgufFile(miss.string())).find("clover_moe.ssm.time_step_rank") != std::string::npos,
               "a clover_moe file without ssm.time_step_rank is refused, naming its own key");
-        check(layout_error(d.path, "clover_moe", tiny, 16, nullptr).empty(), "a complete tiny clover_moe file passes the layout check");
+        check(layout_error(d.path, "clover_moe", tiny, 16, nullptr, dllm).empty(), "a complete tiny clover_moe file passes the layout check");
+        check(layout_error(d.path, "clover_moe", tiny, 16, [](std::vector<Tensor>& ts) {
+                  size_t n = 0;
+                  for (const Tensor& t : ts)
+                      n += t.name == "blk.0.ssm_conv1d.weight_right" || t.name == "blk.0.ssm_bd_history.bias" || t.name == "blk.0.ssm_bd_history.weight";
+                  if (n != 3) ts.clear();
+              }, hub).empty(),
+              "a tiny clover_moe file with Diffuspace's names passes the layout check");
+        check(layout_error(d.path, "clover_moe", tiny, 16, nullptr).empty(), "a tiny clover_moe file without the draft pass's tensors passes it too");
+        const fs::path plain = d.path / "clover-plain.gguf";
+        fixture::write(plain, metadata("clover_moe", clover, 8), {});
+        check(geometry_of(plain, g, k, err) && !g.block_draft, "a clover_moe file without the draft pass's tensors has no draft pass");
         check(layout_error(d.path, "clover_moe", tiny, 16, [](std::vector<Tensor>& ts) {
                   for (auto it = ts.begin(); it != ts.end(); ++it)
                       if (it->name == "blk.1.ssm_bd_logit_scale") { ts.erase(it); return; }
-              }).find("blk.1.ssm_bd_logit_scale") != std::string::npos,
-              "a clover_moe file without a draft-pass tensor is refused, naming it");
+              }, dllm).find("blk.1.ssm_bd_logit_scale") != std::string::npos,
+              "a clover_moe file with only some of the draft pass's tensors is refused, naming it");
         const fs::path q = d.path / "q36nobd.gguf";
         fixture::write(q, metadata("qwen35moe", kQwen36, 8), {});
         check(geometry_of(q, g, k, err) && !g.block_draft, "qwen35moe has no draft pass");

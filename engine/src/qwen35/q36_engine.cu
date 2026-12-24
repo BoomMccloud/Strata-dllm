@@ -19,6 +19,7 @@
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/family_layout.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -1634,10 +1635,11 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.freq_base")) m.rope_base = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
     if (g.block_draft) {
-        const strata::MetaValue *mask = gm.meta().get("tokenizer.ggml.mask_token_id"), *ref = gm.meta().get(p + "ssm.bd_reference_block_size");
-        if (const strata::MetaValue* v = gm.meta().get(p + "expert_block_coreset_top_p")) m.bd_top_p = (float) v->num();
+        auto either = [&](const char* a, const char* b) { const strata::MetaValue* v = gm.meta().get(p + a); return v ? v : gm.meta().get(p + b); };
+        const strata::MetaValue *mask = gm.meta().get("tokenizer.ggml.mask_token_id"), *ref = either("ssm.bd_reference_block_size", "block_size");
+        if (const strata::MetaValue* v = either("expert_block_coreset_top_p", "moe_block_coreset_top_p")) m.bd_top_p = (float) v->num();
         if (!mask || !ref || (int64_t) mask->u >= g.n_vocab || ref->u == 0) {
-            err = "the block-diffusion draft pass needs tokenizer.ggml.mask_token_id and " + p + "ssm.bd_reference_block_size";
+            err = "the block-diffusion draft pass needs tokenizer.ggml.mask_token_id and " + p + "ssm.bd_reference_block_size (or block_size)";
             return false;
         }
         m.bd_mask = (int) mask->u;
@@ -1662,14 +1664,34 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         bytes += t->elements() * 4;
         return upload_f32(*t, gm.shard(s).tensor_data(*t));
     };
-    auto mat = [&](const std::string& name) -> Mat {
+    // GGUFs hold ssm_a as -exp(A_log), below 0 everywhere; Diffuspace's own Clover files hold A_log.  Told apart over the whole
+    // file, since one layer's logs can all be negative
+    bool a_log = false;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        size_t s = 0;
+        const strata::TensorInfo* t = gm.find("blk." + std::to_string(l) + ".ssm_a", &s);
+        if (!t || t->type != 0) continue;
+        std::vector<float> a((size_t) t->elements());
+        std::memcpy(a.data(), gm.shard(s).tensor_data(*t), a.size() * 4);
+        for (const float v : a) a_log |= v >= 0.f;
+    }
+    auto decay = [&](const std::string& name) -> const float* {
+        const float* d = f32(name);
+        if (!a_log) return d;
+        std::vector<float> a((size_t) g.ssm_v_heads);
+        CK(cudaMemcpy(a.data(), d, a.size() * 4, cudaMemcpyDeviceToHost));
+        for (float& v : a) v = -std::exp(v);
+        CK(cudaMemcpy(const_cast<float*>(d), a.data(), a.size() * 4, cudaMemcpyHostToDevice));
+        return d;
+    };
+    auto mat = [&](const std::string& name, bool bf16 = false) -> Mat {
         size_t s = 0;
         const strata::TensorInfo* t = find(name, s);
         Mat w;
         w.type = (int) t->type;
         w.n_in = (int) t->shape[0];
         w.n_out = (int) t->shape[1];
-        if (!K::native_mmvq_supported(w.type)) {
+        if (!K::native_mmvq_supported(w.type) && !(bf16 && w.type == 30)) {
             std::fprintf(stderr, "strata-q36: %s is %s, which the native MMVQ does not take\n", name.c_str(), t->type_name());
             std::exit(1);
         }
@@ -1727,14 +1749,15 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
             y.alpha = f32(L(l, "ssm_alpha.weight"));
             y.beta = f32(L(l, "ssm_beta.weight"));
             y.dt = f32(L(l, "ssm_dt.bias"));
-            y.ssm_a = f32(L(l, "ssm_a"));
+            y.ssm_a = decay(L(l, "ssm_a"));
             y.conv = f32(L(l, "ssm_conv1d.weight"));
             y.ssm_norm = f32(L(l, "ssm_norm.weight"));
             if (g.block_draft) {
-                y.bd_right = f32(L(l, "ssm_conv1d_right"));
-                y.bd_scale = f32(L(l, "ssm_bd_logit_scale"));
-                y.bd_bias = f32(L(l, "ssm_bd_history_bias"));
-                y.bd_c = f32(L(l, "ssm_bd_history_c"));
+                const auto& bd = strata::core::block_draft_names(g);
+                y.bd_right = f32(L(l, bd[0]));
+                y.bd_scale = f32(L(l, bd[1]));
+                y.bd_bias = f32(L(l, bd[2]));
+                y.bd_c = f32(L(l, bd[3]));
             }
         } else {
             y.wq = mat(L(l, "attn_q.weight"));
@@ -1787,7 +1810,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         m.mtp_shnorm = f32(L(l, "nextn.shared_head_norm.weight"));
     }
     m.out_norm = f32("output_norm.weight");
-    m.head = mat("output.weight");
+    m.head = mat("output.weight", true);
     {
         size_t s = 0;
         const strata::TensorInfo* t = find("token_embd.weight", s);
@@ -2619,6 +2642,12 @@ struct Engine {
 
     /// y [T][n_out] = W x [T][n_in] on the native MMVQ, 8 columns per launch.
     void mm(const Mat& w, const float* xin, float* out, int T) {
+        if (w.type == 30) {   // a BF16 output matrix; a row's result does not depend on the rows beside it
+            for (int c = 0; c < T; c += 8)
+                K::bf16_gemv_fp32_mmvf_multi(xin + (size_t) c * w.n_in, w.n_in, (const uint16_t*) w.d, out + (size_t) c * w.n_out, w.n_out,
+                                             w.n_in, w.n_out, std::min(8, T - c), st);
+            return;
+        }
         prep(xin, w.n_in, T, q8);
         apply(w, q8, out, T);
     }
