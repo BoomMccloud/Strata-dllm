@@ -1,3 +1,83 @@
+# Strata with Clover-35B-A3B
+
+This fork of [Strata](https://github.com/Niko1221/Strata) adds [Clover-35B-A3B-Preview](https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview), a finetune of Qwen3.6-35B-A3B that drafts its own tokens. Clover proposes several tokens at once and then checks each one, so text comes out faster and stays the same. It needs no separate draft model.
+
+It is an early version, published by [BoomMccloud](https://github.com/BoomMccloud), who does developer relations for Clover. It is not an official Strata release. Strata's installers and app download the official engine, which cannot load Clover, so build this branch from source.
+
+### Run it
+
+You need Linux, an NVIDIA card, the CUDA toolkit, CMake, a C++20 compiler and Python 3.10 or newer. The model is a 23 GB download.
+
+```bash
+git clone -b clover-support https://github.com/BoomMccloud/Strata-dllm.git
+cd Strata-dllm
+
+# the engine
+cmake -S engine -B build -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native
+cmake --build build --target strata-q36 -j 8
+
+# the server's Python packages
+python3 -m venv .venv
+.venv/bin/pip install -r terminal/requirements.txt
+
+# the model and its tokenizer
+mkdir -p models
+curl -L -o models/clover.gguf https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview-GGUF/resolve/main/Clover-35B-A3B-Preview-Q4_K_M.gguf
+.venv/bin/python terminal/tools/strata_tokenizer.py --gguf models/clover.gguf --out models/clover
+```
+
+Save this as `clover.json` in the same folder:
+
+```json
+{
+  "exe": "build/strata-q36",
+  "args": ["--native", "models/clover.gguf", "--max-context", "32768", "--prefill", "auto", "--mtp", "7"],
+  "cwd": ".",
+  "tokenizer": "models/clover/tokenizer",
+  "model_name": "clover-35b-a3b",
+  "arch": "qwen35moe",
+  "sampling": {"temperature": 0, "presence_penalty": 0.9, "repetition_penalty": 1.05}
+}
+```
+
+Start it:
+
+```bash
+.venv/bin/python terminal/serve/server.py --engine strata --config clover.json
+```
+
+Then open http://127.0.0.1:8095 to chat, or point an OpenAI-compatible client at `http://127.0.0.1:8095/v1`. `--mtp 7` turns drafting on; leave it out for plain decoding. The sampling values are Clover's own defaults.
+
+### Which files work
+
+| GGUF | Status |
+| --- | --- |
+| [Diffuspace](https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview-GGUF) Q4_K_M | Tested, with drafting |
+| Diffuspace Q4_0 and Q8_0 | Not tested |
+| Files without Clover's draft tensors | Load, but run without drafting. Tested on a copy of a Q4_K_M with those tensors removed |
+| bartowski Q4_K_M | Does not load: its first layer mixes expert types, which this engine does not take |
+
+### Speed
+
+Diffuspace Q4_K_M on one NVIDIA DGX Spark, 28 short prompts one at a time, all experts in GPU memory, one run each:
+
+| Settings | No drafting | Drafting | Same text |
+| --- | ---: | ---: | --- |
+| Greedy | 56.6 tok/s | 73.6 tok/s | 28 of 28 |
+| Presence 0.9, repetition 1.05 | 57.3 tok/s | 71.7 tok/s | 28 of 28 |
+
+### Limits
+
+- Only tested on a DGX Spark. Other NVIDIA cards should work but have not been tried, and AMD has not been built.
+- Drafting helps one request at a time. It is off while several requests run together, and when experts do not fit in GPU memory.
+- On very long prompts (around 40,000 tokens) the gain varies, and drafting can be slower than plain decoding.
+- Clover's length and thinking limits (`dllm_length_penalty`, `dllm_think_end_bias`) are not implemented.
+- Pictures are not supported.
+
+Please don't report Clover problems to Strata's maintainers: this fork is not theirs. The rest of this page is Strata's own README.
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
